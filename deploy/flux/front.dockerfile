@@ -38,6 +38,7 @@ COPY --from=front /usr/local/bin/front-embedded /usr/local/bin/front-wrap /usr/l
 # the indexer's user, which the front (root) can still read and write.
 ENV FRONT_NAME=indexer.aglais.quip.network \
     FRONT_UPSTREAM=127.0.0.1:20049 \
+    FRONT_FDM_HOST=quipindexer.app.runonflux.io \
     CERT_DIR=/data/flux-tls-front \
     FDC_BASE=https://dns-controller.quip.network:8445 \
     CERTIFIER_HOSTNAME=certifier.quip.network:9443
