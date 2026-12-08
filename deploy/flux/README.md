@@ -47,11 +47,11 @@ Measured from a box ~0.25 s round trip from the bootnodes. Almost every step
 is a chain of sequential RPC calls, so on a Flux node in Europe, next to
 bootnode-3, each phase should be several times faster.
 
-| From an empty `/data` | Local |
-| --- | --- |
-| Bound to aglais, current height in `/api/telemetry` | 14 s |
-| All 708 miners in `chainMiners` | 2 min |
-| All 649 nodes (567 with a country, 42 countries) | 10 min |
+| From an empty `/data`                                               | Local                                         |
+| ------------------------------------------------------------------- | --------------------------------------------- |
+| Bound to aglais, current height in `/api/telemetry`                 | 14 s                                          |
+| All 708 miners in `chainMiners`                                     | 2 min                                         |
+| All 649 nodes (567 with a country, 42 countries)                    | 10 min                                        |
 | Winner / participation / difficulty history (8,169 qblocks at 384k) | ~20 qblocks/min, latency bound; capped at 1/s |
 
 Authorship counts in `validators` start at the first block this instance sees;
