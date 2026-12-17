@@ -6,7 +6,7 @@
 # Build from deploy/flux:
 #   docker build --platform linux/amd64 --provenance=false --sbom=false -t <tag> .
 #
-# v0.2.3-rc5 pins ca-certificates=20260611-r0, which still trusts emSign ECC
+# v0.2.3 pins ca-certificates=20260611-r0, which still trusts emSign ECC
 # Root CA - G3 and the AAA root that cross-signed the forged eMudhra
 # intermediates. quip-dashboard's validator (jsonrpsee, wss) and miner
 # (reqwest) clients verify through rustls-platform-verifier, which reads this
@@ -19,7 +19,7 @@
 # ones, so the test is "no output".
 #
 # Drop this file once an upstream release ships the fixed package.
-FROM registry.gitlab.com/quip.network/dashboard.quip.network:v0.2.3-rc5@sha256:4534e3474d10a03509124cfd31132d50c84d94db7e9e7357fdb856c27efd5b65
+FROM registry.gitlab.com/quip.network/dashboard.quip.network:v0.2.3@sha256:13683e22984fc142ffa872aa084930b018401a63a495299104fe069f637f225d
 
 COPY trust-store/assert-fixed-bundle.sh /tmp/assert-fixed-bundle.sh
 # Exact versions and no --upgrade: --upgrade would also move every dependency
