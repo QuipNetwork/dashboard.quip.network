@@ -16,20 +16,20 @@
 # Build (amd64, like every Flux image), from an empty context:
 #   BUILDX_BUILDER=default docker build --platform linux/amd64 --provenance=false --sbom=false \
 #     -f deploy/flux/front.dockerfile -t <registry>:<image tag>-front <empty dir>
-ARG FRONT_IMAGE=registry.gitlab.com/quip-infra/flux-tls-front:dnsfb-95b4692@sha256:4ff90cd0390256e8516c7b24b0b731da6afa205dcaf9b0270509805f4c6061b9
-ARG APP_IMAGE=registry.gitlab.com/quip.network/dashboard.quip.network:v0.2.3-rc5-cacerts-67e2d1f@sha256:575adb7e749e1f891d43a4ce6f3f018a5a2e11c0f8d35ed658a8b7b8799ce33d
+ARG FRONT_IMAGE=registry.gitlab.com/quip-infra/flux-tls-front:go1275-be78de4@sha256:6567a2a9a00db532b0f313a364660e9ea6f25f5b315368d2a44817d8ba8325c2
+ARG APP_IMAGE=registry.gitlab.com/quip.network/dashboard.quip.network:v0.2.3-cacerts-385eef3@sha256:aa2d49572e7bb68952317df322513dc84c334761f13dc7cc2841b2e43b975ac6
 FROM ${FRONT_IMAGE} AS front
 
 FROM ${APP_IMAGE}
 # Alpine's nginx for the front. The checks fail the build unless it is linked against
 # OpenSSL 3.5 or newer (ML-KEM) and accepts `resolve` on an upstream server (1.27.3+).
-# The last check: Alpine 3.24's nginx is at least 1.30.8-r0, the release with every 2026 fix in
-# Alpine's security database (the 11-18 release and CVE-2026-132779).
+# The last check: Alpine 3.24's nginx is at least 1.30.9-r0, the release with every 2026 fix in
+# Alpine's security database (the 11-18 release, CVE-2026-132779 and the six 12-09 CVEs).
 RUN apk add --no-cache nginx openssl curl bind-tools gettext-envsubst \
  && nginx -V 2>&1 | grep -Eq '^built with OpenSSL (3\.([5-9]|[1-9][0-9])|[4-9])\.' \
  && printf 'events {}\nhttp { resolver 127.0.0.11; upstream u { zone u 64k; server 127.0.0.1:1 resolve; } }\n' > /tmp/front-check.conf \
  && nginx -t -q -c /tmp/front-check.conf && rm /tmp/front-check.conf \
- && [ "$(apk version -t "$(apk list --installed nginx | cut -d' ' -f1 | sed 's/^nginx-//')" 1.30.8-r0)" != '<' ]
+ && [ "$(apk version -t "$(apk list --installed nginx | cut -d' ' -f1 | sed 's/^nginx-//')" 1.30.9-r0)" != '<' ]
 COPY --from=front /usr/local/bin/certifier /usr/local/bin/certifier
 COPY --from=front /usr/local/lib/front/ /usr/local/lib/front/
 COPY --from=front /etc/nginx/front-templates/ /etc/nginx/front-templates/

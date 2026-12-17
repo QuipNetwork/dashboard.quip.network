@@ -3,12 +3,17 @@
 This branch (`deploy/flux`) holds the Flux spec for the public aglais indexer
 and telemetry API. It is deploy packaging only. The image is the one upstream CI
 publishes for a release tag, plus one thin layer: [`Dockerfile`](Dockerfile)
-installs a CA bundle without the forged eMudhra roots, because v0.2.3-rc5 pins
-one that still trusts them. Nothing else changes, and the binaries are the
+installs a CA bundle without the forged eMudhra roots, because v0.2.3 pins one
+that still trusts them. Nothing else changes, and the binaries are the
 release's. Drop the layer once a release ships ca-certificates 20261020-r0 or
 later. Tag the layered image `<release>-cacerts-<commit>`.
 
-- App: `quipindexer`, 1 instance, non-enterprise
+[`front.dockerfile`](front.dockerfile) then adds flux-tls-front on top, so the
+app's own node terminates TLS with post-quantum key exchange. Rebuild it on
+every new layered image, and tag it `<layered tag>-front-<commit>`. Flux runs
+this one.
+
+- App: `quipindexer`, 1 instance, Encryption (Enterprise) on, static IP
 - URL: <https://indexer.aglais.quip.network/> (a CNAME to
   `quipindexer.app.runonflux.io`, which also answers). It serves `/api/*`
   (CORS `*`), `/files/*` (no CORS header) and the full dashboard at `/`.
