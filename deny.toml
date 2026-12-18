@@ -6,6 +6,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # Unmaintained, no known vulnerability. The workspace uses it directly for RFC 3339
+    # timestamps; moving to jiff or time is a separate change.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; replacing it is a separate change" },
+]
 
 [licenses]
 version = 2
