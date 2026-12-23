@@ -87,7 +87,7 @@ impl Indexer {
             .chain
             .block_hash(best, WorkClass::Live)
             .await?
-            .ok_or_else(|| IndexerError::Invalid("best head hash unavailable".into()))?;
+            .ok_or_else(|| ChainError::Unavailable("best head hash unavailable".into()))?;
         self.store
             .upsert_chain_head(&ChainHead {
                 best_block_number: best.into(),

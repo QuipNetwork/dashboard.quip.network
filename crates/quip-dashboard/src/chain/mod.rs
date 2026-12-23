@@ -193,9 +193,14 @@ pub struct ChainReader {
 impl ChainReader {
     /// Creates a disconnected reader for one endpoint and expected genesis.
     pub fn new(endpoint: impl Into<String>, expected_genesis: BlockHash) -> Self {
+        Self::with_endpoints(vec![endpoint.into()], expected_genesis)
+    }
+    /// Creates a disconnected reader for an ordered list of endpoints on one chain.
+    #[must_use]
+    pub fn with_endpoints(endpoints: Vec<String>, expected_genesis: BlockHash) -> Self {
         let budget = Arc::new(budget::Budget::default());
         Self {
-            transport: transport::Transport::new(endpoint.into(), budget.clone()),
+            transport: transport::Transport::new(endpoints, budget.clone()),
             budget,
             genesis: expected_genesis,
             metadata: Mutex::new(metadata::MetadataCache::default()),
@@ -211,7 +216,7 @@ impl ChainReader {
     /// # Errors
     /// Returns typed RPC, pruning, capability, or malformed-data errors.
     pub async fn discover_genesis(endpoint: impl Into<String>) -> Result<BlockHash, ChainError> {
-        let transport = transport::Transport::new(endpoint.into(), Arc::default());
+        let transport = transport::Transport::new(vec![endpoint.into()], Arc::default());
         transport.connect().await?;
         let result = transport
             .request("chain_getBlockHash", json!([0]), WorkClass::Live)
@@ -219,15 +224,47 @@ impl ChainReader {
         transport.disconnect().await;
         serde_json::from_value(result?).map_err(invalid)
     }
-    /// Connects the persistent transport and verifies its genesis.
+    /// Connects the persistent transport to the first endpoint that is up and on this chain.
+    /// Tries every endpoint once, starting from the current one.
     ///
     /// # Errors
-    /// Returns typed RPC, pruning, capability, or malformed-data errors.
+    /// Returns `GenesisMismatch` only when every endpoint answered for another chain. An
+    /// endpoint that is down could still be the right one, so its error takes precedence.
     pub async fn connect(&self) -> Result<(), ChainError> {
+        let mut failure: Option<ChainError> = None;
+        for _ in 0..self.transport.endpoint_count() {
+            let error = match self.connect_current().await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            tracing::warn!(
+                endpoint = %self.transport.endpoint_label(),
+                %error,
+                "validator endpoint not usable"
+            );
+            self.transport.disconnect().await;
+            self.transport.next_endpoint();
+            if failure
+                .as_ref()
+                .is_none_or(|kept| retry_rank(&error) >= retry_rank(kept))
+            {
+                failure = Some(error);
+            }
+        }
+        Err(failure.unwrap_or(ChainError::Disconnected))
+    }
+    /// Makes the next `connect` start at the following endpoint.
+    pub fn next_endpoint(&self) {
+        self.transport.next_endpoint();
+    }
+    /// Host and port of the endpoint in use, without any credentials from its URL.
+    pub fn endpoint_label(&self) -> String {
+        self.transport.endpoint_label()
+    }
+    async fn connect_current(&self) -> Result<(), ChainError> {
         self.transport.connect().await?;
         let actual = self.block_hash(0, WorkClass::Live).await?;
         if actual != Some(self.genesis) {
-            self.transport.disconnect().await;
             return Err(ChainError::GenesisMismatch {
                 expected: self.genesis,
                 actual: actual.unwrap_or(BlockHash([0; 32])),
@@ -568,6 +605,14 @@ impl ChainReader {
             .as_ref()
             .map(|v| decode::u32_field(v, "spec_version"))
             .transpose()
+    }
+}
+/// Orders connection failures by how likely a retry is to succeed.
+fn retry_rank(error: &ChainError) -> u8 {
+    match error {
+        ChainError::GenesisMismatch { .. } => 0,
+        ChainError::Unavailable(_) | ChainError::Disconnected | ChainError::Busy => 2,
+        _ => 1,
     }
 }
 fn invalid(error: impl std::fmt::Display) -> ChainError {

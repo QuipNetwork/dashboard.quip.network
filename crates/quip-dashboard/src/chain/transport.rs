@@ -14,7 +14,10 @@ use jsonrpsee::{
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, OnceCell, RwLock, Semaphore};
@@ -82,7 +85,9 @@ struct Cache {
     uncached: BTreeMap<String, Weak<CachedResponse>>,
 }
 pub(super) struct Transport {
-    endpoint: String,
+    endpoints: Vec<String>,
+    /// Position in `endpoints` used by the next connection.
+    current: AtomicUsize,
     budget: Arc<Budget>,
     response_jobs: Arc<Semaphore>,
     response_backfill: Arc<Semaphore>,
@@ -94,9 +99,10 @@ pub(super) struct Transport {
     subscriptions: Mutex<Option<HeadSubscriptions>>,
 }
 impl Transport {
-    pub(super) fn new(endpoint: String, budget: Arc<Budget>) -> Self {
+    pub(super) fn new(endpoints: Vec<String>, budget: Arc<Budget>) -> Self {
         Self {
-            endpoint,
+            endpoints,
+            current: AtomicUsize::new(0),
             budget,
             response_jobs: Arc::new(Semaphore::new(4)),
             response_backfill: Arc::new(Semaphore::new(2)),
@@ -108,29 +114,56 @@ impl Transport {
             subscriptions: Mutex::default(),
         }
     }
+    pub(super) fn endpoint_count(&self) -> usize {
+        self.endpoints.len()
+    }
+    fn endpoint(&self) -> Result<&str, ChainError> {
+        self.endpoints
+            .get(self.current.load(Ordering::Relaxed))
+            .map(String::as_str)
+            .ok_or_else(|| ChainError::Invalid("no RPC endpoint is configured".into()))
+    }
+    /// Host and port of the current endpoint. A URL can carry credentials, so logs use this.
+    pub(super) fn endpoint_label(&self) -> String {
+        self.endpoint()
+            .ok()
+            .and_then(|endpoint| url::Url::parse(endpoint).ok())
+            .and_then(|url| {
+                let port = url.port_or_known_default()?;
+                Some(format!("{}:{port}", url.host_str()?))
+            })
+            .unwrap_or_else(|| "invalid endpoint".into())
+    }
+    /// Selects the following endpoint for the next connection, wrapping at the end.
+    pub(super) fn next_endpoint(&self) {
+        let next = self.current.load(Ordering::Relaxed) + 1;
+        self.current
+            .store(next % self.endpoints.len().max(1), Ordering::Relaxed);
+    }
     pub(super) async fn connect(&self) -> Result<(), ChainError> {
         let mut connection = self.connection.write().await;
         if connection.is_some() {
             return Ok(());
         }
-        let next = if self.endpoint.starts_with("ws://") || self.endpoint.starts_with("wss://") {
+        let endpoint = self.endpoint()?;
+        let next = if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
             let build = WsClientBuilder::default()
                 .max_response_size(RESPONSE_LIMIT)
                 .request_timeout(REQUEST_TIMEOUT)
                 .connection_timeout(Duration::from_secs(5))
-                .build(&self.endpoint);
+                .build(endpoint);
             Connection::Ws(
                 tokio::time::timeout(Duration::from_secs(5), build)
                     .await
                     .map_err(|e| ChainError::Unavailable(e.to_string()))?
                     .map_err(rpc_error)?,
             )
-        } else if self.endpoint.starts_with("http://") || self.endpoint.starts_with("https://") {
+        } else if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
             Connection::Http(
                 HttpClientBuilder::default()
                     .max_response_size(RESPONSE_LIMIT)
                     .request_timeout(REQUEST_TIMEOUT)
-                    .build(&self.endpoint)
+                    .build(endpoint)
                     .map_err(rpc_error)?,
             )
         } else {

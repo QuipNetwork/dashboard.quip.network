@@ -209,7 +209,7 @@ impl Indexer {
         };
         let hash =
             self.chain.block_hash(height, class).await?.ok_or_else(|| {
-                IndexerError::Invalid(format!("missing finalized block {height}"))
+                ChainError::Unavailable(format!("missing finalized block {height}"))
             })?;
         let mut delay = Duration::from_secs(1);
         let mut attempts = 0;

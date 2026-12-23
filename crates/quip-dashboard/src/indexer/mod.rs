@@ -14,7 +14,7 @@ use admission::Admission;
 use dashboard_model::{BlockHash as ModelHash, DecimalString};
 use dashboard_store::{CommitResult, GenerationGuard, Indexable, RetainedBlock, Store, StoreError};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 const DOMAINS: [Indexable; 4] = [
@@ -31,6 +31,10 @@ const SPARSE: [Indexable; 3] = [
 const PAGE_SIZE: u32 = 256;
 /// How often missing qblock files are restored and the manifests rebuilt.
 const MAINTAIN_INTERVAL: Duration = Duration::from_secs(3600);
+/// Longest wait for a new finalized block. A frozen validator keeps its connection open.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Observable committed progress. An announced head never counts as a committed head.
 #[derive(Clone, Debug, Default)]
@@ -75,6 +79,7 @@ pub struct Indexer {
     backfill_work: tokio::sync::Mutex<()>,
     sync_gate: tokio::sync::Mutex<sync_gate::SyncGate>,
     progress: watch::Sender<Progress>,
+    head_timeout: Duration,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
@@ -106,6 +111,7 @@ impl Indexer {
                 backfill_work: tokio::sync::Mutex::new(()),
                 sync_gate: tokio::sync::Mutex::new(sync_gate::SyncGate::default()),
                 progress,
+                head_timeout: HEAD_TIMEOUT,
             },
             receiver,
         )
@@ -163,13 +169,15 @@ impl Indexer {
             .send_modify(|progress| progress.admitted = self.admission.active());
         result
     }
-    /// Run until cancellation. Transport failures reconnect with bounded backoff.
+    /// Run until cancellation. Transport failures reconnect with bounded backoff, starting
+    /// at the chain reader's next endpoint.
     /// The store must already be bound to `chain.genesis()` by runtime assembly.
     /// # Errors
     /// Returns conflicting finalized history or invalid persisted state; these cannot be retried safely.
     pub async fn run(&self, cancellation: CancellationToken) -> Result<(), IndexerError> {
-        let mut delay = Duration::from_secs(1);
+        let mut delay = MIN_RETRY_DELAY;
         loop {
+            let started = Instant::now();
             let result = tokio::select! {()=cancellation.cancelled()=>None,result=self.connection()=>Some(result)};
             self.progress.send_modify(|p| {
                 p.connected = false;
@@ -184,9 +192,16 @@ impl Indexer {
                     return Err(error);
                 }
                 self.error(&error);
+                if matches!(error, IndexerError::Chain(_)) {
+                    self.chain.next_endpoint();
+                }
+            }
+            // A connection that held is not part of an ongoing outage.
+            if started.elapsed() > MAX_RETRY_DELAY {
+                delay = MIN_RETRY_DELAY;
             }
             tokio::select! {()=cancellation.cancelled()=>return Ok(()),()=tokio::time::sleep(delay)=>{}}
-            delay = (delay * 2).min(Duration::from_secs(30));
+            delay = (delay * 2).min(MAX_RETRY_DELAY);
         }
     }
     async fn connection(&self) -> Result<(), IndexerError> {
@@ -195,12 +210,22 @@ impl Indexer {
         let hash = self.chain.finalized_head().await?;
         let height = self.chain.header(hash, WorkClass::Live).await?.height()?;
         let first = Target { height, hash };
+        self.check_history(first).await?;
         self.initialize(first).await?;
         let (targets, receiver) = watch::channel(first);
-        self.progress.send_modify(|p| p.connected = true);
+        self.progress.send_modify(|p| {
+            p.connected = true;
+            // The previous validator can have announced blocks this one has not seen.
+            p.best_height = Some(height);
+        });
+        tracing::info!(endpoint = %self.chain.endpoint_label(), height, "validator connected");
         let announce = async {
+            let mut deadline = Instant::now() + self.head_timeout;
             loop {
                 tokio::select! {
+                    ()=tokio::time::sleep_until(deadline)=>{
+                        return Err(ChainError::Unavailable(format!("no new finalized block for {} seconds",self.head_timeout.as_secs())).into());
+                    }
                     result=heads.best.changed()=>{
                         result.map_err(|_|ChainError::Disconnected)?;
                         let update=heads.best.borrow_and_update().clone();
@@ -211,9 +236,11 @@ impl Indexer {
                         let update=heads.finalized.borrow_and_update().clone();
                         if let Some(update)=update {
                             let header=update?;let height=header.height()?;
-                            let hash=self.chain.block_hash(height,WorkClass::Live).await?.ok_or_else(||IndexerError::Invalid("announced finalized hash missing".into()))?;
+                            let hash=self.chain.block_hash(height,WorkClass::Live).await?.ok_or_else(||ChainError::Unavailable("announced finalized hash missing".into()))?;
                             self.observe(Target{height,hash}).await?;
-                            if height>=targets.borrow().height {let _ = targets.send_replace(Target{height,hash});}
+                            let prior=targets.borrow().height;
+                            if height>=prior {let _ = targets.send_replace(Target{height,hash});}
+                            if height>prior {deadline=Instant::now()+self.head_timeout;}
                         }
                     }
                 }
@@ -230,6 +257,31 @@ impl Indexer {
             result=self.backfill(receiver.clone())=>result,
             result=self.reconcile(receiver.clone())=>result,
             result=self.maintain(receiver)=>result,
+        }
+    }
+    /// Refuse a validator that has not finalized the stored target yet, and stop on one
+    /// that finalized different history. Below the stored target, a validator that is
+    /// behind has no block at some heights and may show another fork at others.
+    async fn check_history(&self, first: Target) -> Result<(), IndexerError> {
+        let Some(stored) = self.store.finalized_target().await? else {
+            return Ok(());
+        };
+        let height = stored
+            .height
+            .to_u64()
+            .map_err(|e| IndexerError::Invalid(e.to_string()))?;
+        if first.height < height {
+            return Err(ChainError::Unavailable(format!(
+                "validator is behind: finalized {}, stored target {height}",
+                first.height
+            ))
+            .into());
+        }
+        let expected = chain_hash(&stored.hash);
+        match self.chain.block_hash(height, WorkClass::Live).await? {
+            Some(hash) if hash == expected => Ok(()),
+            Some(_) => Err(StoreError::ConflictingHistory(height.to_string()).into()),
+            None => Err(ChainError::NotFound(expected).into()),
         }
     }
     async fn initialize(&self, target: Target) -> Result<(), IndexerError> {
@@ -521,5 +573,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod failover_tests;
 #[cfg(test)]
 mod restore_tests;
