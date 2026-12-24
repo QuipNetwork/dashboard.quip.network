@@ -2,16 +2,18 @@
 
 This branch (`deploy/flux`) holds the Flux spec for the public aglais indexer
 and telemetry API. It is deploy packaging only. The image is the one upstream CI
-publishes for a release tag, plus one thin layer: [`Dockerfile`](Dockerfile)
+publishes for a release tag, plus three thin layers. [`Dockerfile`](Dockerfile)
 installs a CA bundle without the forged eMudhra roots, because v0.2.3 pins one
-that still trusts them. Nothing else changes, and the binaries are the
-release's. Drop the layer once a release ships ca-certificates 20261020-r0 or
-later. Tag the layered image `<release>-cacerts-<commit>`.
+that still trusts them. Drop the layer once a release ships ca-certificates
+20261020-r0 or later. Tag the layered image `<release>-cacerts-<commit>`.
 
 [`front.dockerfile`](front.dockerfile) then adds flux-tls-front on top, so the
 app's own node terminates TLS with post-quantum key exchange. Rebuild it on
-every new layered image, and tag it `<layered tag>-front-<commit>`. Flux runs
-this one.
+every new layered image, and tag it `<layered tag>-front-<commit>`.
+
+[`failover.dockerfile`](failover.dockerfile) replaces the indexer program with
+the one from QUI-2844, which v0.2.3 doesn't have. Flux runs this one. Drop it
+once a release has that change.
 
 - App: `quipindexer`, 1 instance, Encryption (Enterprise) on, static IP
 - URL: <https://indexer.aglais.quip.network/> (a CNAME to
@@ -32,8 +34,9 @@ this one.
   progress, compare `lastCommittedHeight` in the `/api/health` body with the
   chain's finalized head.
 - The indexer only works against an archive node. All three aglais bootnodes
-  are archive nodes. The URL list is only a failover at startup: after binding,
-  the indexer reconnects to the same bootnode until the process restarts.
+  are archive nodes. It moves to the next URL in the list after a lost
+  connection, or after 60 s without a new finalized block (QUI-2844). It skips
+  a node on another chain, and one that is behind the stored index.
 
 ## Data
 
