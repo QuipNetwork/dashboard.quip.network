@@ -1,0 +1,273 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "**"
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: dashboard-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  test:
+    name: frontend
+    if: >-
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.ref_type != 'tag'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          no-cache: true
+
+      - name: Check and test
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run format:check
+          bun run build
+          bun test
+
+  rust:
+    name: rust
+    if: >-
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.ref_type != 'tag'
+    runs-on: [self-hosted, linux, amd64, docker]
+    container: rust:1.98.1-bookworm
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: dashboard-ci-only
+          POSTGRES_DB: postgres
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      CARGO_TERM_COLOR: always
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: dashboard-ci-only
+      STORE_TEST_POSTGRES_URL: postgresql://postgres:dashboard-ci-only@127.0.0.1:5432/postgres
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools and forward Postgres
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends python3 postgresql-client socat
+          socat TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork TCP:postgres:5432 &
+          ready=0
+          for _attempt in $(seq 1 30); do
+            if pg_isready; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" -eq 1
+          pg_isready
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.98.1
+          rustc --version
+
+      - name: Check and test
+        run: |
+          set -euo pipefail
+          cargo clean -p dashboard-model -p dashboard-store -p quip-dashboard
+          cargo install cargo-deny --locked --version 0.20.2
+          cargo deny check
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace
+          cargo test --locked -p dashboard-store -- --ignored --test-threads=1
+          for test_case in head pressure; do
+            test_database="quip_indexer_pressure_${GITHUB_RUN_ID}_${test_case}"
+            createdb "$test_database"
+            trap 'dropdb --if-exists --force "$test_database"' EXIT
+            export QUIP_INDEXER_TEST_POSTGRES_URL="postgresql://postgres:dashboard-ci-only@127.0.0.1:5432/${test_database}"
+            if [ "$test_case" = head ]; then
+              cargo test --locked -p quip-dashboard --lib received_finalized_head_remains_visible_while_target_write_is_blocked -- --ignored
+            else
+              cargo test --locked -p quip-dashboard --test indexer_replay postgres_pressure_keeps_all_permits_until_database_commit -- --ignored
+            fi
+            dropdb --force "$test_database"
+            trap - EXIT
+          done
+
+  image:
+    name: image-${{ matrix.arch }}
+    if: >-
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository) &&
+      startsWith(github.ref, 'refs/tags/')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: [self-hosted, linux, amd64, docker]
+          - arch: arm64
+            platform: linux/arm64
+            runner: [self-hosted, linux, arm64, docker]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          provenance: false
+          sbom: false
+          tags: ghcr.io/quipnetwork/dashboard.quip.network:${{ github.sha }}-${{ matrix.arch }}
+
+  resolve-floating-tags:
+    name: resolve floating tags
+    if: >-
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository) &&
+      startsWith(github.ref, 'refs/tags/')
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve tags
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          floating=""
+          stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          rc='^v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$'
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            if [[ "$GITHUB_REF_NAME" =~ $stable ]]; then
+              minor="${GITHUB_REF_NAME%.*}"
+              floating="latest ${minor} stable beta"
+            elif [[ "$GITHUB_REF_NAME" =~ $rc ]]; then
+              floating="beta"
+            fi
+          fi
+          printf '%s\n' "$floating" > floating-tags.txt
+          echo "resolved floating tags '${floating}' for ${GITHUB_REF_NAME}"
+
+      - name: Upload tag list
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: floating-tags
+          path: floating-tags.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  manifest:
+    name: manifest
+    needs:
+      - image
+      - resolve-floating-tags
+    if: >-
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository) &&
+      startsWith(github.ref, 'refs/tags/')
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download tag list
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: floating-tags
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Publish manifest list
+        run: |
+          set -euo pipefail
+          image=ghcr.io/quipnetwork/dashboard.quip.network
+          amd64="${image}:${GITHUB_SHA}-amd64"
+          arm64="${image}:${GITHUB_SHA}-arm64"
+          publish() {
+            docker buildx imagetools create --tag "$1" "$amd64" "$arm64"
+          }
+          publish "${image}:${GITHUB_SHA}"
+          publish "${image}:${GITHUB_REF_NAME}"
+          tr ' ' '\n' < floating-tags.txt > /tmp/floating-tags
+          while IFS= read -r tag; do
+            if [ -z "$tag" ]; then
+              continue
+            fi
+            publish "${image}:${tag}"
+          done < /tmp/floating-tags
