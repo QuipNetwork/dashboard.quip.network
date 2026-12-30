@@ -36,7 +36,7 @@ body is canonical UTF-8 JSON (sorted keys, compact separators) matching:
     "quip_version": "0.2.0",
     "protocol_version": 2,
     "in_docker": true,
-    "docker_image": "registry.gitlab.com/quip.network/quip-protocol/quip-network-node-cpu:abc1234"
+    "docker_image": "ghcr.io/quipnetwork/quip-protocol/quip-network-node-cpu:abc1234"
   },
   "miners": {
     "cpu": { "kind": "CPU", "miner_id": "rig-01-CPU-1", "num_cpus": 2 },
