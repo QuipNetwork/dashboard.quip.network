@@ -284,57 +284,55 @@ async fn connect_and_bind(
     health: Option<&quip_dashboard::health::HealthState>,
 ) -> Result<Arc<quip_dashboard::chain::ChainReader>, Box<dyn Error + Send + Sync>> {
     use quip_dashboard::chain::{BlockHash, ChainReader, WorkClass};
-    let bound = store.bound_genesis().await?;
+    let genesis = match store.bound_genesis().await? {
+        Some(genesis) => BlockHash(*genesis.as_bytes()),
+        None => discover_genesis(config).await?,
+    };
+    let endpoints = config
+        .validator_rpc_urls
+        .iter()
+        .map(|endpoint| endpoint.as_str().to_owned())
+        .collect();
+    let chain = Arc::new(ChainReader::with_endpoints(endpoints, genesis));
+    chain.connect().await?;
+    if let Some(health) = health {
+        health.set_phase(quip_dashboard::health::Phase::Verifying);
+    }
+    let result = store
+        .bind_network_with(&dashboard_model::BlockHash::from(genesis.0), |retained| {
+            let chain = chain.clone();
+            async move {
+                let height = retained
+                    .height
+                    .to_string()
+                    .parse::<u64>()
+                    .map_err(|error| dashboard_store::StoreError::Invalid(error.to_string()))?;
+                let hash = chain
+                    .block_hash(height, WorkClass::Live)
+                    .await
+                    .map_err(|error| {
+                        dashboard_store::StoreError::VerificationUnavailable(error.to_string())
+                    })?
+                    .ok_or(dashboard_store::StoreError::NetworkIdentity)?;
+                Ok(dashboard_model::BlockHash::from(hash.0))
+            }
+        })
+        .await;
+    if let Err(error) = result {
+        chain.disconnect().await?;
+        return Err(error.into());
+    }
+    Ok(chain)
+}
+/// The first endpoint that answers decides which chain an unbound database follows.
+async fn discover_genesis(
+    config: &Config,
+) -> Result<quip_dashboard::chain::BlockHash, Box<dyn Error + Send + Sync>> {
     let mut last_error: Box<dyn Error + Send + Sync> = "no validator endpoints configured".into();
     for endpoint in &config.validator_rpc_urls {
-        let genesis = if let Some(genesis) = &bound {
-            BlockHash(*genesis.as_bytes())
-        } else {
-            match ChainReader::discover_genesis(endpoint.as_str()).await {
-                Ok(genesis) => genesis,
-                Err(error) => {
-                    last_error = error.into();
-                    continue;
-                }
-            }
-        };
-        let chain = Arc::new(ChainReader::new(endpoint.as_str(), genesis));
-        if let Err(error) = chain.connect().await {
-            if let quip_dashboard::chain::ChainError::GenesisMismatch { .. } = error {
-                return Err(error.into());
-            }
-            last_error = error.into();
-            continue;
-        }
-        if let Some(health) = health {
-            health.set_phase(quip_dashboard::health::Phase::Verifying);
-        }
-        let result = store
-            .bind_network_with(&dashboard_model::BlockHash::from(genesis.0), |retained| {
-                let chain = chain.clone();
-                async move {
-                    let height = retained
-                        .height
-                        .to_string()
-                        .parse::<u64>()
-                        .map_err(|error| dashboard_store::StoreError::Invalid(error.to_string()))?;
-                    let hash = chain
-                        .block_hash(height, WorkClass::Live)
-                        .await
-                        .map_err(|error| {
-                            dashboard_store::StoreError::VerificationUnavailable(error.to_string())
-                        })?
-                        .ok_or(dashboard_store::StoreError::NetworkIdentity)?;
-                    Ok(dashboard_model::BlockHash::from(hash.0))
-                }
-            })
-            .await;
-        match result {
-            Ok(()) => return Ok(chain),
-            Err(error) => {
-                chain.disconnect().await?;
-                return Err(error.into());
-            }
+        match quip_dashboard::chain::ChainReader::discover_genesis(endpoint.as_str()).await {
+            Ok(genesis) => return Ok(genesis),
+            Err(error) => last_error = error.into(),
         }
     }
     Err(last_error)
