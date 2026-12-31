@@ -111,6 +111,10 @@ jobs:
       - name: Check and test
         run: |
           set -euo pipefail
+          # First, before any other cargo command: `cargo clean -p` rewrites an
+          # out-of-date Cargo.lock, and every --locked step below would then
+          # pass against the rewritten file.
+          cargo metadata --locked --format-version 1 >/dev/null
           cargo clean -p dashboard-model -p dashboard-store -p quip-dashboard
           cargo install cargo-deny --locked --version 0.20.2
           cargo deny check
